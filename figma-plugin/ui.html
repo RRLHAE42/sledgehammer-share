@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font: 12px/1.4 Inter, -apple-system, "Segoe UI", sans-serif; color: var(--figma-color-text, #222); background: var(--figma-color-bg, #fff); padding: 14px; }
+  h1 { font-size: 13px; font-weight: 600; margin-bottom: 10px; }
+  .status { display: flex; align-items: center; gap: 8px; padding: 10px; border: 1px solid var(--figma-color-border, #e5e5e5); border-radius: 6px; margin-bottom: 10px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #b3b3b3; flex: none; }
+  .dot.on { background: #14ae5c; } .dot.wait { background: #ffa629; } .dot.err { background: #f24822; }
+  .row { display: flex; gap: 6px; align-items: center; margin-bottom: 8px; }
+  label { color: var(--figma-color-text-secondary, #666); }
+  .port { margin-right: auto; } .port b { font-weight: 600; }
+  input { width: 72px; padding: 5px 6px; border: 1px solid var(--figma-color-border, #ddd); border-radius: 4px; background: transparent; color: inherit; font: inherit; }
+  button { padding: 5px 10px; border: 0; border-radius: 4px; background: var(--figma-color-bg-brand, #0d99ff); color: #fff; font: inherit; cursor: pointer; }
+  button.secondary { background: transparent; color: inherit; border: 1px solid var(--figma-color-border, #ddd); }
+  button:disabled { opacity: .4; cursor: default; }
+  .hint { color: var(--figma-color-text-secondary, #666); margin-bottom: 8px; }
+  .log { height: 120px; overflow-y: auto; font: 10px/1.4 ui-monospace, Menlo, monospace; border: 1px solid var(--figma-color-border, #eee); border-radius: 4px; padding: 6px; color: var(--figma-color-text-secondary, #666); }
+  .ok { color: #14ae5c; } .err { color: #f24822; }
+</style>
+</head>
+<body>
+  <h1>Sledgehammer</h1>
+  <div class="status"><div class="dot" id="dot"></div><span id="statusText">Not connected</span></div>
+  <div class="row">
+    <span class="port">Port <b>51229</b></span>
+    <button id="connect">Connect</button>
+    <button id="disconnect" class="secondary" disabled>Stop</button>
+  </div>
+  <p class="hint">Press the Sledgehammer button in VS Code's bottom bar. Sledgehammer always runs on port 51229, so there's no port to pick.</p>
+  <div class="log" id="log"></div>
+<script>
+  var dot = document.getElementById('dot'), statusText = document.getElementById('statusText');
+  var PORT = 51229, logEl = document.getElementById('log');
+  var connectBtn = document.getElementById('connect'), stopBtn = document.getElementById('disconnect');
+  var ws = null, wanted = false, retryTimer = null, helloTimer = null, fileName = '', editorType = '';
+
+  function log(text, cls) {
+    var d = document.createElement('div'); if (cls) d.className = cls;
+    d.textContent = new Date().toLocaleTimeString() + '  ' + text;
+    logEl.appendChild(d); logEl.scrollTop = logEl.scrollHeight;
+    if (logEl.children.length > 80) logEl.removeChild(logEl.firstChild);
+  }
+  function setState(state, text) { dot.className = 'dot ' + state; statusText.textContent = text; connectBtn.disabled = wanted; stopBtn.disabled = !wanted; connectBtn.textContent = state === 'on' ? 'Connected' : (wanted ? 'Connecting…' : 'Connect'); }
+
+  function connect() {
+    var port = PORT;
+    wanted = true; clearTimeout(retryTimer); clearTimeout(helloTimer);
+    setState('wait', 'Connecting to port ' + port + '…');
+    if (ws) { var old = ws; ws = null; old.onclose = old.onmessage = old.onerror = null; try { old.close(); } catch (e) {} }
+    var sock;
+    try { sock = ws = new WebSocket('ws://localhost:' + port); } catch (e) { return retry(port); }
+    ws.onopen = function () {
+      if (sock !== ws) return;
+      ws.send(JSON.stringify({ type: 'register', role: 'plugin', fileName: fileName, editorType: editorType }));
+      // Sledgehammer answers at once. If nothing answers, another program holds the port.
+      helloTimer = setTimeout(function () {
+        if (sock !== ws) return;
+        var msg = 'Something other than Sledgehammer is on port ' + port + '. In VS Code, run "Sledgehammer: Who is using port 51229?"';
+        setState('err', 'Port ' + port + ' is taken by another program'); log(msg, 'err');
+        ws = null; sock.onclose = sock.onmessage = sock.onerror = null; try { sock.close(); } catch (e) {}
+        if (wanted) { clearTimeout(retryTimer); retryTimer = setTimeout(connect, 5000); }
+      }, 4000);
+    };
+    ws.onmessage = function (ev) {
+      if (sock !== ws) return;
+      var msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.registered) { clearTimeout(helloTimer); setState('on', 'Connected on port ' + port); log('Connected to the Sledgehammer server', 'ok'); return; }
+      if (msg.type === 'ping') { ws.send(JSON.stringify({ type: 'pong' })); return; }
+      if (msg.type === 'execute') {
+        log('Running ' + (msg.label || 'code') + '…');
+        parent.postMessage({ pluginMessage: { type: 'execute', requestId: msg.requestId, code: msg.code, args: msg.args || {} } }, '*');
+      }
+    };
+    ws.onclose = function () { if (sock !== ws) return; clearTimeout(helloTimer); ws = null; if (wanted) retry(port); else setState('', 'Not connected'); };
+    ws.onerror = function () {};
+  }
+  function retry(port) {
+    setState('wait', 'Waiting for Sledgehammer in VS Code on port ' + port + '…');
+    clearTimeout(retryTimer); retryTimer = setTimeout(connect, 3000);
+  }
+  function disconnect() { wanted = false; clearTimeout(retryTimer); clearTimeout(helloTimer); if (ws) { var old = ws; ws = null; old.onclose = old.onmessage = old.onerror = null; try { old.close(); } catch (e) {} } setState('', 'Not connected'); log('Stopped'); }
+
+  connectBtn.onclick = connect; stopBtn.onclick = disconnect;
+  window.onmessage = function (event) {
+    var msg = event.data.pluginMessage; if (!msg) return;
+    if (msg.type === 'init') { fileName = msg.fileName; editorType = msg.editorType; connect(); return; }
+    if (msg.type === 'result') {
+      log(msg.success ? 'Done' : 'Error: ' + msg.error, msg.success ? 'ok' : 'err');
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'result', requestId: msg.requestId, success: msg.success, result: msg.result, error: msg.error }));
+    }
+  };
+  parent.postMessage({ pluginMessage: { type: 'init' } }, '*');
+</script>
+</body>
+</html>
